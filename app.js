@@ -1,0 +1,277 @@
+"use strict";
+/* SHO RYDERS MC Arizona — officers pilot (phase 1)
+   Local pilot mode: localStorage, seeded with Quix full admin only.
+   Supabase-ready: fill SUPABASE_URL / SUPABASE_ANON_KEY in config.js,
+   run supabase/schema.sql, then swap the Store layer for Supabase queries.
+   No real SMS/email delivery is claimed or attempted in this build. */
+const CFG = window.SHO_CONFIG || {};
+const CLUB = CFG.CLUB || { cashApp: "$shorydersmc", cashAppUrl: "https://cash.app/$shorydersmc", zelle: "", duesActiveMonthly: 40, lateFee: 2 };
+const SUPABASE_READY = Boolean(CFG.SUPABASE_URL && CFG.SUPABASE_ANON_KEY);
+const OFFICERS = ["President", "Vice President", "Secretary", "Treasurer", "Sergeant at Arms", "Road Captain"];
+const DUES_VIEWERS = ["President", "Vice President", "Sergeant at Arms", "Treasurer"]; // + Quix full admin
+const $ = (s, r) => (r || document).querySelector(s);
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const money = (n) => "$" + Number(n || 0).toFixed(2);
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+function hashPin(pin) { let h = 5381; const s = "sho:" + pin; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return "h" + h.toString(36); }
+
+/* ---------- Store (local pilot; swap for Supabase later) ---------- */
+const KEY = "sho-ryders-pilot-v1";
+function seed() {
+  return {
+    members: [{ id: "quix", roadName: "Quix", govName: "", title: "Member", status: "active", phone: "", email: "", emergencyName: "", emergencyPhone: "", emergencyRel: "", birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: true, pinHash: null, balance: 0 }],
+    events: [], rsvps: [], attendance: [], announcements: [], votes: [], minutes: [],
+    documents: [{ id: uid(), title: "Club bylaws", note: "Upload the signed bylaws file in Supabase Storage and link it here.", url: "" }],
+    suspensions: [], fines: [], paymentsPending: [], ledger: [], mileage: [], alerts: [],
+    settings: { zelle: CLUB.zelle || "", cashApp: CLUB.cashApp, cashAppUrl: CLUB.cashAppUrl }
+  };
+}
+let DB;
+try { DB = JSON.parse(localStorage.getItem(KEY)) || seed(); } catch (e) { DB = seed(); }
+function save() { localStorage.setItem(KEY, JSON.stringify(DB)); }
+save();
+let me = null, tab = "home";
+
+const isOfficer = (m) => m && (m.fullAdmin || OFFICERS.includes(m.title));
+const canSeeAllDues = (m) => m && (m.fullAdmin || DUES_VIEWERS.includes(m.title));
+const isProspectLike = (m) => m && (m.status === "prospect" || m.status === "hang-around");
+const memberById = (id) => DB.members.find((m) => m.id === id);
+const displayName = (m) => m.roadName || m.govName || "Member";
+function duesOwed(m) {
+  if (m.status === "retired" || m.status === "hang-around") return 0;
+  if (m.status === "prospect") return Number(m.prospectDues || 0);
+  return CLUB.duesActiveMonthly;
+}
+function balanceClass(b) { return b > 0 ? "balance-green" : b < 0 ? "balance-red" : "balance-white"; }
+function secondSaturday(year, month) { const d = new Date(year, month, 1); const off = (6 - d.getDay() + 7) % 7; return new Date(year, month, 1 + off + 7, 11, 0); }
+function nextMeeting() { const now = new Date(); let d = secondSaturday(now.getFullYear(), now.getMonth()); if (d < now) d = secondSaturday(now.getFullYear(), now.getMonth() + 1); return d; }
+function fmtDate(d) { return new Date(d).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }); }
+
+/* ---------- Splash / login ---------- */
+if (CFG.HOME_PHOTO_URL) { const img = $("#homePhoto"); img.src = CFG.HOME_PHOTO_URL; img.hidden = false; $(".chrome-ring").style.display = "none"; }
+function refreshLoginList() {
+  $("#loginMember").innerHTML = DB.members.map((m) => `<option value="${esc(m.id)}">${esc(displayName(m))}${m.fullAdmin ? " (full admin)" : ""}</option>`).join("");
+}
+$("#showLogin").onclick = () => { refreshLoginList(); $("#splash").classList.add("hidden"); $("#login").classList.remove("hidden"); };
+$("#backSplash").onclick = () => { $("#login").classList.add("hidden"); $("#splash").classList.remove("hidden"); };
+$("#doLogin").onclick = () => {
+  const m = memberById($("#loginMember").value); const pin = $("#loginPin").value.trim(); const msg = $("#loginMsg");
+  if (!m) { msg.textContent = "Pick your name first."; return; }
+  if (pin.length < 4) { msg.textContent = "PIN must be at least 4 numbers."; return; }
+  if (!m.pinHash) { m.pinHash = hashPin(pin); save(); msg.textContent = ""; enter(m); return; } // first login sets PIN
+  if (m.pinHash !== hashPin(pin)) { msg.textContent = "That PIN does not match. Try again, or ask Quix/an officer to reset it."; return; }
+  enter(m);
+};
+function enter(m) {
+  me = m; tab = "home";
+  $("#login").classList.add("hidden"); $("#splash").classList.add("hidden"); $("#app").classList.remove("hidden");
+  $("#whoami").textContent = " — " + displayName(me) + (me.fullAdmin ? " · Full admin" : " · " + me.title);
+  $("#pilotBanner").textContent = SUPABASE_READY
+    ? "Supabase keys are set. Live data sync is the next wiring step — this build still reads/writes the local pilot store."
+    : "Pilot mode: data saves on this device only until Supabase keys are added in config.js.";
+  render();
+}
+$("#logout").onclick = () => location.reload();
+
+/* ---------- Tabs ---------- */
+function tabsFor() {
+  if (isProspectLike(me)) return [["home", "Home"], ["events", "Events"], ["financial", "My Dues"], ["myclub", "My Club"]];
+  return [["home", "Home"], ["events", "Events"], ["members", "Members"], ["financial", "Financial"], ["votes", "Votes"], ["minutes", "Minutes"], ["vault", "Vault"], ["officers", "Officers"], ["myclub", "My Club"]];
+}
+function render() {
+  $("#tabbar").innerHTML = tabsFor().map(([id, label]) => `<button data-tab="${id}" class="${tab === id ? "active" : ""}">${label}</button>`).join("");
+  document.querySelectorAll("#tabbar button").forEach((b) => b.onclick = () => { tab = b.dataset.tab; render(); });
+  ({ home: vHome, events: vEvents, members: vMembers, financial: vFinancial, votes: vVotes, minutes: vMinutes, vault: vVault, officers: vOfficers, myclub: vMyClub }[tab] || vHome)();
+}
+const screen = (html) => { $("#screen").innerHTML = html; };
+
+/* ---------- Home ---------- */
+function vHome() {
+  const nm = nextMeeting();
+  const ann = isProspectLike(me) ? "" : `<div class="card"><h3>Announcements</h3>${DB.announcements.length ? "<ul class='clean'>" + DB.announcements.map((a) => `<li><strong>${esc(a.title)}</strong><br>${esc(a.body)}<br><span class="tiny muted">${esc(a.by)} · ${fmtDate(a.at)}</span></li>`).join("") + "</ul>" : "<p class='muted'>No announcements yet.</p>"}
+  ${(me.fullAdmin || ["President", "Secretary"].includes(me.title)) ? `<input id="annTitle" placeholder="Announcement title"><textarea id="annBody" placeholder="Announcement"></textarea><button class="btn btn-primary" id="annPost">Post announcement</button>` : ""}</div>`;
+  const alerts = DB.alerts.filter((a) => !a.ackedBy || !a.ackedBy.includes(me.id));
+  screen(`<h2>Home</h2>
+  <div class="card"><h3>Next mandatory meeting</h3><p><strong>${fmtDate(nm)}</strong><br><span class="muted">Second Saturday, 11:00 a.m. Location / Zoom link is posted with the event.</span></p>
+  <button class="btn" onclick="document.querySelector('[data-tab=events]').click()">See events &amp; RSVP</button></div>
+  <div class="card"><h3>Alerts ${alerts.length ? `<span class="badge red">${alerts.length}</span>` : ""}</h3>
+  ${alerts.length ? "<ul class='clean'>" + alerts.map((a) => `<li>${esc(a.text)} <button class="btn btn-small" data-ack="${a.id}">Acknowledge</button></li>`).join("") + "</ul>" : "<p class='muted'>Nothing needs your attention.</p>"}</div>
+  ${ann}
+  <div class="card"><h3>Your dues</h3><p>Balance: <span class="${balanceClass(me.balance)}">${money(me.balance)}</span> <span class="muted">(green = ahead, red = behind, white = current). Only you${canSeeAllDues(me) ? " and dues officers" : ""} can see this.</span></p></div>`);
+  document.querySelectorAll("[data-ack]").forEach((b) => b.onclick = () => { const a = DB.alerts.find((x) => x.id === b.dataset.ack); a.ackedBy = a.ackedBy || []; a.ackedBy.push(me.id); save(); render(); });
+  const post = $("#annPost"); if (post) post.onclick = () => { const t = $("#annTitle").value.trim(), b = $("#annBody").value.trim(); if (!t || !b) return alert("Title and announcement are both needed."); DB.announcements.unshift({ id: uid(), title: t, body: b, by: displayName(me), at: Date.now() }); save(); render(); };
+}
+
+/* ---------- Events + RSVP ---------- */
+function vEvents() {
+  const canAddMandatory = me.fullAdmin || ["Secretary", "President", "Vice President", "Sergeant at Arms", "Road Captain"].includes(me.title);
+  screen(`<h2>Events &amp; Rides</h2>
+  <div class="card"><h3>Mandatory meeting</h3><p>${fmtDate(nextMeeting())} — second Saturday, 11:00 a.m.</p><p class="muted">Reminders (when texting is connected): one month ahead, no less than two weeks, week-of, and day-before. Texting is not live in this pilot build.</p></div>
+  ${DB.events.length ? DB.events.map((e) => {
+    const rs = DB.rsvps.filter((r) => r.eventId === e.id);
+    const count = (s) => rs.filter((r) => r.status === s).length;
+    const mine = rs.find((r) => r.memberId === me.id);
+    return `<div class="card"><h3>${esc(e.title)} ${e.mandatory ? '<span class="badge">Mandatory</span>' : ""}</h3>
+    <p>${fmtDate(e.at)}<br><span class="muted">${esc(e.location || "")} ${e.zoom ? "· Zoom: " + esc(e.zoom) : ""}</span></p>
+    <p><span class="badge green">${count("going")} going</span> <span class="badge grey">${count("maybe")} maybe</span> <span class="badge red">${count("cant")} can't</span></p>
+    <div class="row">${["going", "maybe", "cant"].map((s) => `<button class="btn ${mine && mine.status === s ? "btn-primary" : ""}" data-rsvp="${e.id}:${s}">${s === "going" ? "Going" : s === "maybe" ? "Maybe" : "Can't make it"}</button>`).join("")}</div></div>`;
+  }).join("") : "<div class='card'><p class='muted'>No events posted yet. Other clubs' bike nights and charity events can be added by any member.</p></div>"}
+  <div class="card"><h3>Add event</h3>
+  <input id="evTitle" placeholder="Event title"><input id="evAt" type="datetime-local">
+  <input id="evLoc" placeholder="Location"><input id="evZoom" placeholder="Zoom link (if any)">
+  <label><input type="checkbox" id="evMand" style="width:auto" ${canAddMandatory ? "" : "disabled"}> Mandatory meeting/run ${canAddMandatory ? "" : "(officers only)"}</label>
+  <button class="btn btn-primary" id="evAdd">Add event</button></div>`);
+  document.querySelectorAll("[data-rsvp]").forEach((b) => b.onclick = () => { const [eid, s] = b.dataset.rsvp.split(":"); DB.rsvps = DB.rsvps.filter((r) => !(r.eventId === eid && r.memberId === me.id)); DB.rsvps.push({ id: uid(), eventId: eid, memberId: me.id, status: s }); save(); render(); });
+  $("#evAdd").onclick = () => { const t = $("#evTitle").value.trim(), at = $("#evAt").value; if (!t || !at) return alert("Title and date/time are needed."); DB.events.push({ id: uid(), title: t, at: new Date(at).getTime(), location: $("#evLoc").value.trim(), zoom: $("#evZoom").value.trim(), mandatory: $("#evMand").checked }); DB.events.sort((a, b) => a.at - b.at); save(); render(); };
+}
+
+/* ---------- Members ---------- */
+function vMembers() {
+  const groups = [["active", "Active members"], ["retired", "Retired members"], ["prospect", "Prospects"], ["hang-around", "Hang-arounds"]];
+  const officer = isOfficer(me);
+  screen(`<h2>Members</h2>` + groups.map(([st, label]) => {
+    const list = DB.members.filter((m) => m.status === st);
+    return `<div class="card"><h3>${label} (${list.length})</h3>${list.length ? "<ul class='clean'>" + list.map((m) => `<li><strong>${esc(displayName(m))}</strong> <span class="badge grey">${esc(m.title)}</span>
+      ${canSeeAllDues(me) ? `<br>Dues balance: <span class="${balanceClass(m.balance)}">${money(m.balance)}</span>` : ""}
+      ${officer && m.emergencyName ? `<br><span class="tiny">Emergency (officers only): ${esc(m.emergencyName)} · ${esc(m.emergencyPhone)} · ${esc(m.emergencyRel)}</span>` : ""}
+      ${officer && m.govName ? `<br><span class="tiny muted">Government name (officers only): ${esc(m.govName)}</span>` : ""}</li>`).join("") + "</ul>" : "<p class='muted'>None yet.</p>"}</div>`;
+  }).join("") + `
+  <div class="card"><h3>Add member</h3>
+  <p class="tiny muted">Active/retired: road name, contact number and emergency contact required; government name optional. Prospects/hang-arounds: government name required, no road name. Roster changes by the Secretary need President + Vice President approval once Supabase is live; in this pilot, Quix/officers add directly for testing.</p>
+  <label>Title / Office<select id="nmTitle">${[...OFFICERS, "Member", "Retired member", "Prospect", "Hang-around"].map((t) => `<option>${t}</option>`).join("")}</select></label>
+  <input id="nmRoad" placeholder="Road name"><input id="nmGov" placeholder="Government name (e.g. John Smith)">
+  <input id="nmPhone" placeholder="Contact number *" inputmode="tel"><input id="nmEmail" placeholder="Email">
+  <input id="nmEmName" placeholder="Emergency contact name *"><input id="nmEmPhone" placeholder="Emergency contact phone *" inputmode="tel">
+  <input id="nmEmRel" placeholder="Emergency contact relationship *">
+  <button class="btn btn-primary" id="nmAdd">Add member</button></div>`);
+  $("#nmAdd").onclick = () => {
+    const title = $("#nmTitle").value;
+    const status = title === "Retired member" ? "retired" : title === "Prospect" ? "prospect" : title === "Hang-around" ? "hang-around" : "active";
+    const road = $("#nmRoad").value.trim(), gov = $("#nmGov").value.trim(), phone = $("#nmPhone").value.trim();
+    const en = $("#nmEmName").value.trim(), ep = $("#nmEmPhone").value.trim(), er = $("#nmEmRel").value.trim();
+    if (!phone || !en || !ep || !er) return alert("Contact number and full emergency contact are required.");
+    if ((status === "prospect" || status === "hang-around") && !gov) return alert("Government name is required for prospects and hang-arounds.");
+    if ((status === "active" || status === "retired") && !road) return alert("Road name is required for active/retired members.");
+    DB.members.push({ id: uid(), roadName: (status === "prospect" || status === "hang-around") ? "" : road, govName: gov, title, status, phone, email: $("#nmEmail").value.trim(), emergencyName: en, emergencyPhone: ep, emergencyRel: er, birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: false, pinHash: null, balance: 0 });
+    save(); render();
+  };
+}
+
+/* ---------- Financial Report ---------- */
+function vFinancial() {
+  const owed = Math.max(0, duesOwed(me) - Math.max(0, me.balance));
+  const treasurer = me.fullAdmin || me.title === "Treasurer";
+  screen(`<h2>Financial Report</h2>
+  <div class="card"><h3>Pay Dues</h3>
+    <p>Your balance: <span class="${balanceClass(me.balance)}">${money(me.balance)}</span><br>
+    <span class="muted">Active dues ${money(CLUB.duesActiveMonthly)}/month, due by the second Saturday; ${money(CLUB.lateFee)} late fee after that. Retired and hang-arounds pay $0. Prospect dues vary per prospect.</span></p>
+    <div class="row">
+      <a class="btn btn-primary" style="text-align:center;text-decoration:none" href="${esc(DB.settings.cashAppUrl)}" target="_blank" rel="noopener">Pay with Cash App ${esc(DB.settings.cashApp)}</a>
+      <button class="btn" id="payZelle">Pay with Zelle</button>
+    </div>
+    <p id="zelleInfo" class="muted">${DB.settings.zelle ? "Zelle: " + esc(DB.settings.zelle) : "Zelle info has not been entered yet — the Treasurer, Vice President or President adds it."}</p>
+    <p class="tiny muted">Cash, Apple Pay also accepted. Cash App/Zelle payments are recorded as pending until the Treasurer confirms them.</p>
+    <div class="row"><input id="payAmt" type="number" min="0" step="0.01" placeholder="Amount paid" value="${owed || ""}"><button class="btn" id="payRecord">Record payment for Treasurer confirmation</button></div>
+  </div>
+  ${canSeeAllDues(me) ? `<div class="card"><h3>All dues status</h3><table><tr><th>Member</th><th>Status</th><th>Balance</th></tr>
+    ${DB.members.map((m) => `<tr><td>${esc(displayName(m))}</td><td>${esc(m.status)}</td><td class="${balanceClass(m.balance)}">${money(m.balance)}</td></tr>`).join("")}</table>
+    <p class="tiny muted">Visible to President, Vice President, Sergeant at Arms, Treasurer and Quix only. Members see only their own balance.</p></div>` : ""}
+  ${treasurer ? `<div class="card"><h3>Treasurer</h3>
+    <p class="muted">All finance — dues, late fees, fines, payments, ledger, prospect dues — is Treasurer-only. Fine changes need President + Vice President approval.</p>
+    <h4>Pending payments</h4>${DB.paymentsPending.length ? "<ul class='clean'>" + DB.paymentsPending.map((p) => `<li>${esc(displayName(memberById(p.memberId) || {}))} — ${money(p.amount)} via ${esc(p.method)} <button class="btn btn-small" data-confirm="${p.id}">Confirm received</button></li>`).join("") + "</ul>" : "<p class='muted'>None pending.</p>"}
+    <h4>Payment destinations</h4><input id="setZelle" placeholder="Zelle destination" value="${esc(DB.settings.zelle)}">
+    <input id="setCash" placeholder="Cash App $cashtag" value="${esc(DB.settings.cashApp)}">
+    <button class="btn" id="setSave">Save destinations</button>
+    <h4>Excel import</h4><p class="muted">Treasurer Excel/CSV import (Member, Dues Paid, Dues Owed) wires up with Supabase. President, Vice President and Sergeant at Arms get a notification on every import. Not live in this pilot build.</p></div>` : ""}
+  <div class="card"><h3>Your ledger</h3>${DB.ledger.filter((l) => l.memberId === me.id).length ? "<ul class='clean'>" + DB.ledger.filter((l) => l.memberId === me.id).map((l) => `<li>${fmtDate(l.at)} — ${esc(l.note)}: ${money(l.amount)}</li>`).join("") + "</ul>" : "<p class='muted'>No entries yet.</p>"}</div>`);
+  $("#payZelle").onclick = () => alert(DB.settings.zelle ? "Send Zelle to: " + DB.settings.zelle : "Zelle info has not been entered yet. Ask the Treasurer.");
+  $("#payRecord").onclick = () => { const amt = Number($("#payAmt").value); if (!(amt > 0)) return alert("Enter the amount you paid."); DB.paymentsPending.push({ id: uid(), memberId: me.id, amount: amt, method: "Cash App/Zelle/cash", at: Date.now() }); save(); alert("Recorded as pending. The Treasurer confirms it before it hits your ledger."); render(); };
+  document.querySelectorAll("[data-confirm]").forEach((b) => b.onclick = () => { const p = DB.paymentsPending.find((x) => x.id === b.dataset.confirm); const m = memberById(p.memberId); if (m) m.balance = Number(m.balance || 0) + p.amount; DB.ledger.unshift({ id: uid(), memberId: p.memberId, amount: p.amount, note: "Dues payment confirmed (" + p.method + ")", at: Date.now() }); DB.paymentsPending = DB.paymentsPending.filter((x) => x.id !== p.id); save(); render(); });
+  const ss = $("#setSave"); if (ss) ss.onclick = () => { DB.settings.zelle = $("#setZelle").value.trim(); DB.settings.cashApp = $("#setCash").value.trim() || "$shorydersmc"; DB.settings.cashAppUrl = "https://cash.app/" + DB.settings.cashApp.replace(/^\$/, "$"); save(); render(); };
+}
+
+/* ---------- Votes ---------- */
+function vVotes() {
+  screen(`<h2>Votes</h2>
+  <p class="muted">President votes only as tiebreaker — except approving a prospect to become a member, which needs 100% of active members and the President votes normally.</p>
+  ${DB.votes.length ? DB.votes.map((v) => `<div class="card"><h3>${esc(v.motion)}</h3><p>${esc(v.details || "")}</p>
+    <p>Yes ${v.yes} · No ${v.no} · Abstain ${v.abstain} — <strong>${esc(v.result || "open")}</strong><br><span class="tiny muted">${fmtDate(v.at)}</span></p>
+    <div class="row">${["yes", "no", "abstain"].map((s) => `<button class="btn" data-vote="${v.id}:${s}">${s[0].toUpperCase() + s.slice(1)}</button>`).join("")}</div></div>`).join("") : "<div class='card'><p class='muted'>No votes recorded yet.</p></div>"}
+  <div class="card"><h3>Record a vote</h3><input id="vtMotion" placeholder="Motion"><textarea id="vtDetails" placeholder="Details"></textarea>
+  <button class="btn btn-primary" id="vtAdd">Add vote</button></div>`);
+  document.querySelectorAll("[data-vote]").forEach((b) => b.onclick = () => { const [id, s] = b.dataset.vote.split(":"); const v = DB.votes.find((x) => x.id === id); v[s]++; save(); render(); });
+  $("#vtAdd").onclick = () => { const m = $("#vtMotion").value.trim(); if (!m) return alert("Motion is needed."); DB.votes.unshift({ id: uid(), motion: m, details: $("#vtDetails").value.trim(), yes: 0, no: 0, abstain: 0, result: "open", at: Date.now() }); save(); render(); };
+}
+
+/* ---------- Minutes ---------- */
+function vMinutes() {
+  const canWrite = me.fullAdmin || ["Secretary", "President", "Vice President"].includes(me.title);
+  screen(`<h2>Meeting Minutes</h2>
+  ${DB.minutes.length ? DB.minutes.map((m) => `<div class="card"><h3>${esc(m.title)}</h3><p class="tiny muted">${fmtDate(m.at)} · by ${esc(m.by)}</p><p>${esc(m.body)}</p></div>`).join("") : "<div class='card'><p class='muted'>No minutes recorded yet.</p></div>"}
+  ${canWrite ? `<div class="card"><h3>Record monthly meeting minutes</h3><input id="mnTitle" placeholder="Meeting title / date"><textarea id="mnBody" rows="6" placeholder="Minutes / notes / action items"></textarea>
+  <button class="btn btn-primary" id="mnAdd">Save minutes</button>
+  <p class="tiny muted">Audio recording + live transcription and sending notes to active members wire up with Supabase. Not live in this pilot build.</p></div>` : "<p class='muted'>Secretary records minutes; President/VP can step in. Everyone can read.</p>"}`);
+  const add = $("#mnAdd"); if (add) add.onclick = () => { const t = $("#mnTitle").value.trim(), b = $("#mnBody").value.trim(); if (!t || !b) return alert("Title and minutes are both needed."); DB.minutes.unshift({ id: uid(), title: t, body: b, by: displayName(me), at: Date.now() }); save(); render(); };
+}
+
+/* ---------- Vault ---------- */
+function vVault() {
+  if (isProspectLike(me)) { screen("<h2>Vault</h2><div class='card'><p>Prospects and hang-arounds do not have vault access.</p></div>"); return; }
+  screen(`<h2>Vault</h2><p class="muted">All active and retired members can see the vault. Officers upload/manage documents. Prospects and hang-arounds have no access.</p>
+  ${DB.documents.map((d) => `<div class="card"><h3>${esc(d.title)}</h3><p>${esc(d.note || "")}</p>${d.url ? `<a class="btn" href="${esc(d.url)}" target="_blank" rel="noopener">Open / download</a>` : "<p class='tiny muted'>File link not added yet (Supabase Storage).</p>"}</div>`).join("")}
+  ${isOfficer(me) ? `<div class="card"><h3>Add document link</h3><input id="docTitle" placeholder="Title (bylaws, rules, form...)"><input id="docUrl" placeholder="Supabase Storage file URL"><button class="btn btn-primary" id="docAdd">Add</button></div>` : ""}`);
+  const add = $("#docAdd"); if (add) add.onclick = () => { const t = $("#docTitle").value.trim(); if (!t) return alert("Title is needed."); DB.documents.push({ id: uid(), title: t, url: $("#docUrl").value.trim(), note: "" }); save(); render(); };
+}
+
+/* ---------- Officers ---------- */
+const DUTIES = {
+  "President": "Leads the club. Approves roster + fine changes with the VP. Votes only as tiebreaker (except prospect-to-member, 100% rule).",
+  "Vice President": "Second in command. Approves roster + fine changes with the President.",
+  "Secretary": "Member status, attendance, meeting minutes, roster requests, sends member access codes.",
+  "Treasurer": "ALL finance: dues, late fees, fines, payments, ledger, prospect dues, Excel import.",
+  "Sergeant at Arms": "Discipline and suspensions. No finance. Sees all dues status.",
+  "Road Captain": "Only person who adds/adjusts mandatory rides and runs."
+};
+function vOfficers() {
+  const canSuspend = me.fullAdmin || ["Sergeant at Arms", "President", "Vice President"].includes(me.title);
+  screen(`<h2>Officers</h2>
+  <div class="card"><h3>Suspensions</h3>${DB.suspensions.length ? "<ul class='clean'>" + DB.suspensions.map((s) => `<li><strong>${esc(s.who)}</strong> — ${esc(s.reason)}<br><span class="tiny muted">${esc(s.start)} to ${esc(s.end || "open")}</span></li>`).join("") + "</ul>" : "<p class='muted'>No one is suspended.</p>"}
+  ${canSuspend ? `<input id="susWho" placeholder="Member road name"><input id="susReason" placeholder="Reason"><div class="row"><input id="susStart" type="date"><input id="susEnd" type="date"></div><button class="btn" id="susAdd">Add suspension</button>` : "<p class='tiny muted'>Only President, Vice President and Sergeant at Arms adjust suspensions.</p>"}</div>
+  ${OFFICERS.map((o) => { const holder = DB.members.find((m) => m.title === o); return `<div class="card"><h3>${o}</h3><p><strong>${holder ? esc(displayName(holder)) : "Not assigned yet"}</strong></p><p class="muted">${DUTIES[o]}</p></div>`; }).join("")}
+  <div class="card"><h3>Privacy rules</h3><p>Members see only their own balance. President, Vice President, Sergeant at Arms and Treasurer see everybody's dues status. Emergency contacts and government names are officers-only. Prospects see only events, rides and their own dues — no vault, no announcements. Quix has full admin access.</p></div>`);
+  const add = $("#susAdd"); if (add) add.onclick = () => { const w = $("#susWho").value.trim(), r = $("#susReason").value.trim(); if (!w || !r) return alert("Member and reason are needed."); DB.suspensions.unshift({ id: uid(), who: w, reason: r, start: $("#susStart").value, end: $("#susEnd").value }); save(); render(); };
+}
+
+/* ---------- My Club (compact) ---------- */
+function vMyClub() {
+  const myMiles = DB.mileage.filter((x) => x.memberId === me.id).reduce((a, x) => a + Number(x.miles || 0), 0);
+  const alerts = DB.alerts.filter((a) => !a.ackedBy || !a.ackedBy.includes(me.id)).length;
+  screen(`<h2>My Club</h2>
+  <div class="card"><h3>${esc(displayName(me))}</h3><p>${esc(me.title)}${me.fullAdmin ? " · Full admin" : ""} · ${esc(me.status)}<br>
+  Dues balance: <span class="${balanceClass(me.balance)}">${money(me.balance)}</span></p>
+  <div class="row"><button class="btn btn-primary" id="quickMiles">Log Miles</button><button class="btn btn-primary" id="quickPay">Pay Dues</button></div></div>
+  <details class="card"><summary>Profile Details</summary>
+    <p>Phone: ${esc(me.phone || "—")}<br>Email: ${esc(me.email || "—")}<br>Birthday: ${esc(me.birthday || "—")}<br>Club anniversary: ${esc(me.anniversary || "—")}<br>About: ${esc(me.about || "—")}</p>
+    <input id="pfPhone" placeholder="Phone" value="${esc(me.phone)}"><input id="pfEmail" placeholder="Email" value="${esc(me.email)}">
+    <label>Birthday<input id="pfBday" type="date" value="${esc(me.birthday)}"></label>
+    <label>Club anniversary<input id="pfAnn" type="date" value="${esc(me.anniversary)}"></label>
+    <textarea id="pfAbout" placeholder="About me">${esc(me.about)}</textarea>
+    <button class="btn" id="pfSave">Save profile</button>
+    <p class="tiny muted">Emergency contacts are officers-only and never show on your profile.</p></details>
+  <details class="card"><summary>Riding Record</summary>
+    <p>Total miles logged: <strong>${myMiles.toFixed(1)}</strong></p>
+    <div class="row"><input id="miAmt" type="number" min="0" step="0.1" placeholder="Miles"><button class="btn" id="miAdd">Log miles</button></div>
+    <p class="tiny muted">GPS Start ride / End ride tracking: web GPS pauses when the phone screen locks. Background GPS needs a native app later.</p>
+    ${DB.mileage.filter((x) => x.memberId === me.id).length ? "<ul class='clean'>" + DB.mileage.filter((x) => x.memberId === me.id).map((x) => `<li>${fmtDate(x.at)} — ${Number(x.miles).toFixed(1)} miles</li>`).join("") + "</ul>" : "<p class='muted'>No rides logged yet.</p>"}</details>
+  <details class="card"><summary>Alerts ${alerts ? `(${alerts} need attention)` : ""}</summary>
+    <p>${alerts ? alerts + " alert(s) need attention on Home." : "Nothing needs attention."}</p>
+    <button class="btn" onclick="document.querySelector('[data-tab=home]').click()">Open Home alerts</button></details>
+  <details class="card"><summary>Settings</summary>
+    <label>New PIN<input id="newPin" type="password" inputmode="numeric" placeholder="At least 4 numbers"></label>
+    <button class="btn" id="pinSave">Change PIN</button></details>`);
+  $("#quickPay").onclick = () => { tab = "financial"; render(); };
+  $("#quickMiles").onclick = () => { const el = $("#miAmt"); if (el) { el.scrollIntoView(); el.focus(); } };
+  $("#pfSave").onclick = () => { me.phone = $("#pfPhone").value.trim(); me.email = $("#pfEmail").value.trim(); me.birthday = $("#pfBday").value; me.anniversary = $("#pfAnn").value; me.about = $("#pfAbout").value.trim(); save(); alert("Profile saved."); render(); };
+  $("#miAdd").onclick = () => { const v = Number($("#miAmt").value); if (!(v > 0)) return alert("Enter miles greater than 0."); DB.mileage.unshift({ id: uid(), memberId: me.id, miles: v, at: Date.now() }); save(); render(); };
+  $("#pinSave").onclick = () => { const p = $("#newPin").value.trim(); if (p.length < 4) return alert("PIN must be at least 4 numbers."); me.pinHash = hashPin(p); save(); alert("PIN changed."); };
+}
