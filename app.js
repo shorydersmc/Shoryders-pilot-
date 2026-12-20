@@ -198,6 +198,38 @@ $("#doAuthSignup").onclick = async () => {
   if (r.data && r.data.access_token) { saveSession(r.data); msg.textContent = ""; finishAuthLogin(msg); }
   else msg.textContent = "Account created. Check that email to confirm, then sign in above. An officer still must put this email on your roster record.";
 };
+/* ---------- Password recovery (Supabase reset email link) ---------- */
+const recoveryParams = new URLSearchParams((location.hash || "").replace(/^#/, ""));
+const recoveryToken = recoveryParams.get("type") === "recovery" ? recoveryParams.get("access_token") : null;
+if (recoveryToken) {
+  $("#splash").classList.add("hidden"); $("#login").classList.add("hidden"); $("#app").classList.add("hidden");
+  $("#recovery").classList.remove("hidden");
+}
+$("#doRecovery").onclick = async () => {
+  const password = $("#recoveryPassword").value, confirm = $("#recoveryPasswordConfirm").value, msg = $("#recoveryMsg");
+  if (password.length < 6) { msg.textContent = "Password must be at least 6 characters."; return; }
+  if (password !== confirm) { msg.textContent = "Passwords do not match. Type the same password twice."; return; }
+  msg.textContent = "Setting new password…";
+  try {
+    const r = await fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/auth/v1/user", {
+      method: "PUT",
+      headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + recoveryToken, "Content-Type": "application/json" },
+      body: JSON.stringify({ password }) });
+    if (!r.ok) { let d = null; try { d = await r.json(); } catch (e) {}
+      msg.textContent = "Could not set password: " + ((d && (d.error_description || d.msg || d.error)) || r.status) + ". The reset link may have expired — tap Forgot password? on the login screen for a new one."; return; }
+  } catch (e) { msg.textContent = "Could not reach Supabase. Check your connection and try again."; return; }
+  history.replaceState(null, "", location.pathname + location.search);
+  $("#recovery").classList.add("hidden"); refreshLoginList(); $("#login").classList.remove("hidden");
+  $("#authMsg").textContent = "Password updated. Sign in with your email and new password.";
+};
+$("#doForgotPassword").onclick = async () => {
+  const email = $("#authEmail").value.trim(), msg = $("#authMsg");
+  if (!email) { msg.textContent = "Type your email above first, then tap Forgot password?"; return; }
+  msg.textContent = "Sending reset email…";
+  const r = await authFetch("recover", { email });
+  msg.textContent = r.ok ? "Check your email for a password reset link, then open it to set a new password."
+    : "Could not send reset email: " + ((r.data && (r.data.error_description || r.data.msg || r.data.error)) || r.status);
+};
 function enter(m) {
   me = m; tab = "home";
   $("#login").classList.add("hidden"); $("#splash").classList.add("hidden"); $("#app").classList.remove("hidden");
