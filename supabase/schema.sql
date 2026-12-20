@@ -20,6 +20,7 @@ create table if not exists public.members (
   road_name text,                           -- required for active/retired
   gov_name text,                            -- officers-only; required prospect/hang-around
   title text not null default 'Member',     -- President/VP/Secretary/Treasurer/Sergeant at Arms/Road Captain/Member/Retired member/Prospect/Hang-around
+  secondary_title text,                     -- optional second office (e.g. LL: Vice President + Treasurer)
   status text not null default 'active' check (status in ('active','retired','prospect','hang-around')),
   phone text not null,
   email text,
@@ -35,6 +36,8 @@ create table if not exists public.members (
   balance numeric(10,2) not null default 0, -- + ahead (green), - behind (red), 0 current (white)
   created_at timestamptz not null default now()
 );
+
+alter table public.members add column if not exists secondary_title text;
 
 create table if not exists public.dues_ledger (
   id uuid primary key default gen_random_uuid(),
@@ -212,10 +215,11 @@ create policy rsvps_write on public.rsvps for all to authenticated
 create policy dues_ledger_read on public.dues_ledger for select to authenticated using (
   member_id = (select id from public.current_member())
   or (select full_admin or title in ('President','Vice President','Sergeant at Arms','Treasurer')
+      or secondary_title in ('President','Vice President','Sergeant at Arms','Treasurer')
       from public.current_member()));
 create policy payments_pending_read on public.payments_pending for select to authenticated using (
   member_id = (select id from public.current_member())
-  or (select full_admin or title = 'Treasurer' from public.current_member()));
+  or (select full_admin or title = 'Treasurer' or secondary_title = 'Treasurer' from public.current_member()));
 create policy mileage_logs_read on public.mileage_logs for select to authenticated using (true);
 create policy mileage_logs_write on public.mileage_logs for all to authenticated
   using (member_id = (select id from public.current_member()))
@@ -247,6 +251,7 @@ create policy suspensions_read on public.suspensions for select to authenticated
 create policy fines_read on public.fines for select to authenticated using (
   member_id = (select id from public.current_member())
   or (select full_admin or title in ('President','Vice President','Sergeant at Arms','Treasurer')
+      or secondary_title in ('President','Vice President','Sergeant at Arms','Treasurer')
       from public.current_member()));
 create policy vote_acknowledgements_read on public.vote_acknowledgements
   for select to authenticated using (true);

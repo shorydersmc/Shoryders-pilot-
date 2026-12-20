@@ -21,7 +21,7 @@ function hashPin(pin) { let h = 5381; const s = "sho:" + pin; for (let i = 0; i 
 const KEY = "sho-ryders-pilot-v1";
 function seed() {
   return {
-    members: [{ id: "quix", roadName: "Quix", govName: "", title: "Member", status: "active", phone: "", email: "", emergencyName: "", emergencyPhone: "", emergencyRel: "", birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: true, pinHash: null, balance: 0 }],
+    members: [{ id: "quix", roadName: "Quix", govName: "", title: "Member", secondaryTitle: "", status: "active", phone: "", email: "", emergencyName: "", emergencyPhone: "", emergencyRel: "", birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: true, pinHash: null, balance: 0 }],
     events: [], rsvps: [], attendance: [], announcements: [], votes: [], minutes: [],
     documents: [{ id: uid(), title: "Club bylaws", note: "Upload the signed bylaws file in Supabase Storage and link it here.", url: "" }],
     suspensions: [], fines: [], paymentsPending: [], ledger: [], mileage: [], alerts: [],
@@ -67,7 +67,7 @@ function sbUpsert(table, row, conflict) {
   if (!SUPABASE_READY || syncState === "tables-missing") return;
   sbFetch(table + "?on_conflict=" + conflict, { method: "POST", headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + authToken(), "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=representation" }, body: JSON.stringify(row) }).catch(() => {});
 }
-const mapMember = (r, prev) => ({ id: r.id, roadName: r.road_name || "", govName: r.gov_name || "", title: r.title || "Member",
+const mapMember = (r, prev) => ({ id: r.id, roadName: r.road_name || "", govName: r.gov_name || "", title: r.title || "Member", secondaryTitle: r.secondary_title || (prev ? prev.secondaryTitle || "" : ""),
   status: r.status || "active", phone: r.phone || "", email: r.email || "", emergencyName: r.emergency_name || "",
   emergencyPhone: r.emergency_phone || "", emergencyRel: r.emergency_relationship || "", birthday: r.birthday || "",
   anniversary: r.club_anniversary || "", about: r.about || "", bloodType: r.blood_type || "", allergies: r.allergies || "",
@@ -76,7 +76,9 @@ const mapMember = (r, prev) => ({ id: r.id, roadName: r.road_name || "", govName
 async function syncFromSupabase() {
   if (!SUPABASE_READY) { syncState = "local"; return; }
   try {
-    const probe = await sbFetch("members?select=id,auth_user_id,road_name,title,status,phone,email,birthday,club_anniversary,about,prospect_dues,sponsor_id,prospect_since,full_admin,created_at&order=created_at.asc");
+    const memberCols = "id,auth_user_id,road_name,title,secondary_title,status,phone,email,birthday,club_anniversary,about,prospect_dues,sponsor_id,prospect_since,full_admin,created_at";
+    let probe = await sbFetch("members?select=" + memberCols + "&order=created_at.asc");
+    if (!probe.ok) probe = await sbFetch("members?select=" + memberCols.replace("secondary_title,", "") + "&order=created_at.asc"); // pre-migration fallback
     if (probe.status === 404) { syncState = "tables-missing"; refreshBanner(); return; }
     if (!probe.ok) { syncState = (probe.status === 401 || probe.status === 403) ? "rls-empty" : "offline"; refreshBanner(); return; }
     if (!Array.isArray(probe.data) || !probe.data.length) { syncState = "rls-empty"; refreshBanner(); return; }
@@ -115,8 +117,10 @@ async function syncFromSupabase() {
 }
 
 
-const isOfficer = (m) => m && (m.fullAdmin || OFFICERS.includes(m.title));
-const canSeeAllDues = (m) => m && (m.fullAdmin || DUES_VIEWERS.includes(m.title));
+const isOfficer = (m) => m && (m.fullAdmin || OFFICERS.includes(m.title) || OFFICERS.includes(m.secondaryTitle));
+const isTreasurer = (m) => m && (m.fullAdmin || m.title === "Treasurer" || m.secondaryTitle === "Treasurer");
+const displayTitle = (m) => m.secondaryTitle ? m.title + " / " + m.secondaryTitle : m.title;
+const canSeeAllDues = (m) => m && (m.fullAdmin || DUES_VIEWERS.includes(m.title) || DUES_VIEWERS.includes(m.secondaryTitle));
 const isProspectLike = (m) => m && (m.status === "prospect" || m.status === "hang-around");
 const memberById = (id) => DB.members.find((m) => m.id === id);
 const displayName = (m) => m.roadName || m.govName || "Member";
@@ -168,7 +172,7 @@ async function finishAuthLogin(msg) {
     if (r.ok) { m.authUserId = uidAuth; await syncFromSupabase(); m = memberById(m.id) || m; }
   }
   if (!m) { // signed in but not on roster yet: local stub, no shared rows until officer adds email
-    m = { id: "auth-" + (uidAuth || email), roadName: email.split("@")[0] || "Member", govName: "", title: "Member",
+    m = { id: "auth-" + (uidAuth || email), roadName: email.split("@")[0] || "Member", govName: "", title: "Member", secondaryTitle: "",
       status: "active", phone: "", email, emergencyName: "", emergencyPhone: "", emergencyRel: "", birthday: "",
       anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "",
       fullAdmin: false, pinHash: null, balance: 0 };
@@ -197,7 +201,7 @@ $("#doAuthSignup").onclick = async () => {
 function enter(m) {
   me = m; tab = "home";
   $("#login").classList.add("hidden"); $("#splash").classList.add("hidden"); $("#app").classList.remove("hidden");
-  $("#whoami").textContent = " — " + displayName(me) + (me.fullAdmin ? " · Full admin" : " · " + me.title);
+  $("#whoami").textContent = " — " + displayName(me) + (me.fullAdmin ? " · Full admin" : " · " + displayTitle(me));
   $("#pilotBanner").textContent = syncBannerText();
   render();
 }
@@ -263,7 +267,7 @@ function vMembers() {
   const officer = isOfficer(me);
   screen(`<h2>Members</h2>` + groups.map(([st, label]) => {
     const list = DB.members.filter((m) => m.status === st);
-    return `<div class="card"><h3>${label} (${list.length})</h3>${list.length ? "<ul class='clean'>" + list.map((m) => `<li><strong>${esc(displayName(m))}</strong> <span class="badge grey">${esc(m.title)}</span>
+    return `<div class="card"><h3>${label} (${list.length})</h3>${list.length ? "<ul class='clean'>" + list.map((m) => `<li><strong>${esc(displayName(m))}</strong> <span class="badge grey">${esc(displayTitle(m))}</span>
       ${canSeeAllDues(me) ? `<br>Dues balance: <span class="${balanceClass(m.balance)}">${money(m.balance)}</span>` : ""}
       ${officer && m.emergencyName ? `<br><span class="tiny">Emergency (officers only): ${esc(m.emergencyName)} · ${esc(m.emergencyPhone)} · ${esc(m.emergencyRel)}</span>` : ""}
       ${officer && m.govName ? `<br><span class="tiny muted">Government name (officers only): ${esc(m.govName)}</span>` : ""}</li>`).join("") + "</ul>" : "<p class='muted'>None yet.</p>"}</div>`;
@@ -284,7 +288,7 @@ function vMembers() {
     if (!phone || !en || !ep || !er) return alert("Contact number and full emergency contact are required.");
     if ((status === "prospect" || status === "hang-around") && !gov) return alert("Government name is required for prospects and hang-arounds.");
     if ((status === "active" || status === "retired") && !road) return alert("Road name is required for active/retired members.");
-    const nm = { id: uid(), roadName: (status === "prospect" || status === "hang-around") ? "" : road, govName: gov, title, status, phone, email: $("#nmEmail").value.trim(), emergencyName: en, emergencyPhone: ep, emergencyRel: er, birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: false, pinHash: null, balance: 0 };
+    const nm = { id: uid(), roadName: (status === "prospect" || status === "hang-around") ? "" : road, govName: gov, title, secondaryTitle: "", status, phone, email: $("#nmEmail").value.trim(), emergencyName: en, emergencyPhone: ep, emergencyRel: er, birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: false, pinHash: null, balance: 0 };
     DB.members.push(nm);
     if (authSession) sbFetch("rpc/upsert_member", { method: "POST", body: JSON.stringify({ p_id: null, p_road_name: nm.roadName || null, p_gov_name: gov || null, p_title: title, p_status: status, p_phone: phone, p_email: nm.email || null, p_emergency_name: en, p_emergency_phone: ep, p_emergency_relationship: er, p_prospect_dues: null }) }).catch(() => {});
     save(); render();
@@ -294,7 +298,7 @@ function vMembers() {
 /* ---------- Financial Report ---------- */
 function vFinancial() {
   const owed = Math.max(0, duesOwed(me) - Math.max(0, me.balance));
-  const treasurer = me.fullAdmin || me.title === "Treasurer";
+  const treasurer = isTreasurer(me);
   screen(`<h2>Financial Report</h2>
   <div class="card"><h3>Pay Dues</h3>
     <p>Your balance: <span class="${balanceClass(me.balance)}">${money(me.balance)}</span><br>
@@ -371,7 +375,7 @@ function vOfficers() {
   screen(`<h2>Officers</h2>
   <div class="card"><h3>Suspensions</h3>${DB.suspensions.length ? "<ul class='clean'>" + DB.suspensions.map((s) => `<li><strong>${esc(s.who)}</strong> — ${esc(s.reason)}<br><span class="tiny muted">${esc(s.start)} to ${esc(s.end || "open")}</span></li>`).join("") + "</ul>" : "<p class='muted'>No one is suspended.</p>"}
   ${canSuspend ? `<input id="susWho" placeholder="Member road name"><input id="susReason" placeholder="Reason"><div class="row"><input id="susStart" type="date"><input id="susEnd" type="date"></div><button class="btn" id="susAdd">Add suspension</button>` : "<p class='tiny muted'>Only President, Vice President and Sergeant at Arms adjust suspensions.</p>"}</div>
-  ${OFFICERS.map((o) => { const holder = DB.members.find((m) => m.title === o); return `<div class="card"><h3>${o}</h3><p><strong>${holder ? esc(displayName(holder)) : "Not assigned yet"}</strong></p><p class="muted">${DUTIES[o]}</p></div>`; }).join("")}
+  ${OFFICERS.map((o) => { const holder = DB.members.find((m) => m.title === o || m.secondaryTitle === o); return `<div class="card"><h3>${o}</h3><p><strong>${holder ? esc(displayName(holder)) : "Not assigned yet"}</strong></p><p class="muted">${DUTIES[o]}</p></div>`; }).join("")}
   <div class="card"><h3>Privacy rules</h3><p>Members see only their own balance. President, Vice President, Sergeant at Arms and Treasurer see everybody's dues status. Emergency contacts and government names are officers-only. Prospects see only events, rides and their own dues — no vault, no announcements. Quix has full admin access.</p></div>`);
   const add = $("#susAdd"); if (add) add.onclick = () => { const w = $("#susWho").value.trim(), r = $("#susReason").value.trim(); if (!w || !r) return alert("Member and reason are needed."); DB.suspensions.unshift({ id: uid(), who: w, reason: r, start: $("#susStart").value, end: $("#susEnd").value }); save(); render(); };
 }
@@ -381,7 +385,7 @@ function vMyClub() {
   const myMiles = DB.mileage.filter((x) => x.memberId === me.id).reduce((a, x) => a + Number(x.miles || 0), 0);
   const alerts = DB.alerts.filter((a) => !a.ackedBy || !a.ackedBy.includes(me.id)).length;
   screen(`<h2>My Club</h2>
-  <div class="card"><h3>${esc(displayName(me))}</h3><p>${esc(me.title)}${me.fullAdmin ? " · Full admin" : ""} · ${esc(me.status)}<br>
+  <div class="card"><h3>${esc(displayName(me))}</h3><p>${esc(displayTitle(me))}${me.fullAdmin ? " · Full admin" : ""} · ${esc(me.status)}<br>
   Dues balance: <span class="${balanceClass(me.balance)}">${money(me.balance)}</span></p>
   <div class="row"><button class="btn btn-primary" id="quickMiles">Log Miles</button><button class="btn btn-primary" id="quickPay">Pay Dues</button></div></div>
   <details class="card"><summary>Profile Details</summary>

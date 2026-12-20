@@ -26,6 +26,8 @@
 -- each officer creates their account in the app with that same email.
 
 -- ---------- Helpers ----------
+alter table public.members add column if not exists secondary_title text;
+
 create or replace function public.my_member_id()
 returns uuid language sql stable security definer set search_path = public as
 $$ select id from public.members where auth_user_id = auth.uid() limit 1 $$;
@@ -33,6 +35,10 @@ $$ select id from public.members where auth_user_id = auth.uid() limit 1 $$;
 create or replace function public.my_title()
 returns text language sql stable security definer set search_path = public as
 $$ select title from public.members where auth_user_id = auth.uid() limit 1 $$;
+
+create or replace function public.my_secondary_title()
+returns text language sql stable security definer set search_path = public as
+$$ select secondary_title from public.members where auth_user_id = auth.uid() limit 1 $$;
 
 create or replace function public.my_status()
 returns text language sql stable security definer set search_path = public as
@@ -44,13 +50,20 @@ $$ select coalesce((select full_admin from public.members where auth_user_id = a
 
 create or replace function public.is_officer()
 returns boolean language sql stable security definer set search_path = public as
-$$ select public.is_full_admin() or public.my_title() in
-   ('President','Vice President','Secretary','Treasurer','Sergeant at Arms','Road Captain') $$;
+$$ select public.is_full_admin()
+   or public.my_title() in ('President','Vice President','Secretary','Treasurer','Sergeant at Arms','Road Captain')
+   or public.my_secondary_title() in ('President','Vice President','Secretary','Treasurer','Sergeant at Arms','Road Captain') $$;
 
 create or replace function public.is_dues_viewer()
 returns boolean language sql stable security definer set search_path = public as
-$$ select public.is_full_admin() or public.my_title() in
-   ('President','Vice President','Sergeant at Arms','Treasurer') $$;
+$$ select public.is_full_admin()
+   or public.my_title() in ('President','Vice President','Sergeant at Arms','Treasurer')
+   or public.my_secondary_title() in ('President','Vice President','Sergeant at Arms','Treasurer') $$;
+
+create or replace function public.is_treasurer()
+returns boolean language sql stable security definer set search_path = public as
+$$ select public.is_full_admin() or public.my_title() = 'Treasurer'
+   or public.my_secondary_title() = 'Treasurer' $$;
 
 create or replace function public.is_active_retired()
 returns boolean language sql stable security definer set search_path = public as
@@ -129,11 +142,11 @@ grant select, insert, update, delete on
   to authenticated;
 -- Members: column-level only. No gov/emergency/blood/allergies/balance.
 revoke all on public.members from authenticated;
-grant select (id, auth_user_id, road_name, title, status, phone, email,
+grant select (id, auth_user_id, road_name, title, secondary_title, status, phone, email,
   birthday, club_anniversary, about, prospect_dues, sponsor_id,
   prospect_since, full_admin, created_at) on public.members to authenticated;
 grant update (auth_user_id) on public.members to authenticated; -- self-link only (policy below)
-grant execute on function public.my_member_id(), public.my_title(),
+grant execute on function public.my_member_id(), public.my_title(), public.my_secondary_title(), public.is_treasurer(),
   public.my_status(), public.is_full_admin(), public.is_officer(),
   public.is_dues_viewer(), public.is_active_retired(), public.dues_balances(),
   public.officer_member_details(), public.upsert_member(uuid,text,text,text,text,text,text,text,text,text,numeric),
@@ -199,30 +212,29 @@ create policy vote_ack_write on public.vote_acknowledgements for all to authenti
 create policy ledger_read on public.dues_ledger for select to authenticated
   using (member_id = public.my_member_id() or public.is_dues_viewer());
 create policy ledger_write on public.dues_ledger for all to authenticated
-  using (public.is_full_admin() or public.my_title() = 'Treasurer')
-  with check (public.is_full_admin() or public.my_title() = 'Treasurer');
+  using (public.is_treasurer())
+  with check (public.is_treasurer());
 create policy payments_read on public.payments_pending for select to authenticated
-  using (member_id = public.my_member_id() or public.is_full_admin()
-         or public.my_title() = 'Treasurer');
+  using (member_id = public.my_member_id() or public.is_treasurer());
 create policy payments_insert on public.payments_pending for insert to authenticated
   with check (member_id = public.my_member_id());
 create policy payments_update on public.payments_pending for update to authenticated
-  using (public.is_full_admin() or public.my_title() = 'Treasurer')
-  with check (public.is_full_admin() or public.my_title() = 'Treasurer');
+  using (public.is_treasurer())
+  with check (public.is_treasurer());
 create policy payments_delete on public.payments_pending for delete to authenticated
-  using (public.is_full_admin() or public.my_title() = 'Treasurer');
+  using (public.is_treasurer());
 
 -- Fines: Treasurer requests/changes; President + VP approve (their updates);
 -- read own or dues viewers. App enforces both-approvals before effect.
 create policy fines_read on public.fines for select to authenticated
   using (member_id = public.my_member_id() or public.is_dues_viewer());
 create policy fines_insert on public.fines for insert to authenticated
-  with check (public.is_full_admin() or public.my_title() = 'Treasurer');
+  with check (public.is_treasurer());
 create policy fines_update on public.fines for update to authenticated
-  using (public.is_full_admin() or public.my_title() in ('Treasurer','President','Vice President'))
-  with check (public.is_full_admin() or public.my_title() in ('Treasurer','President','Vice President'));
+  using (public.is_treasurer() or public.my_title() in ('President','Vice President'))
+  with check (public.is_treasurer() or public.my_title() in ('President','Vice President'));
 create policy fines_delete on public.fines for delete to authenticated
-  using (public.is_full_admin() or public.my_title() = 'Treasurer');
+  using (public.is_treasurer());
 
 -- Announcements: active/retired read; President/Secretary/full admin post.
 create policy announcements_read on public.announcements for select to authenticated
