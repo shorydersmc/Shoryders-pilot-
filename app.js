@@ -390,8 +390,12 @@ function vMyClub() {
     <label>Birthday<input id="pfBday" type="date" value="${esc(me.birthday)}"></label>
     <label>Club anniversary<input id="pfAnn" type="date" value="${esc(me.anniversary)}"></label>
     <textarea id="pfAbout" placeholder="About me">${esc(me.about)}</textarea>
+    <h4>Emergency contact</h4>
+    <input id="pfEmName" placeholder="Emergency contact name" value="${esc(me.emergencyName)}">
+    <input id="pfEmPhone" placeholder="Emergency contact phone" inputmode="tel" value="${esc(me.emergencyPhone)}">
+    <input id="pfEmRel" placeholder="Emergency contact relationship" value="${esc(me.emergencyRel)}">
     <button class="btn" id="pfSave">Save profile</button>
-    <p class="tiny muted">Emergency contacts are officers-only and never show on your profile.</p></details>
+    <p class="tiny muted">Emergency contact info is officers-only: only officers can see it, and it never shows on your public profile.</p></details>
   <details class="card"><summary>Riding Record</summary>
     <p>Total miles logged: <strong>${myMiles.toFixed(1)}</strong></p>
     <div class="row"><input id="miAmt" type="number" min="0" step="0.1" placeholder="Miles"><button class="btn" id="miAdd">Log miles</button></div>
@@ -405,7 +409,22 @@ function vMyClub() {
     <button class="btn" id="pinSave">Change PIN</button></details>`);
   $("#quickPay").onclick = () => { tab = "financial"; render(); };
   $("#quickMiles").onclick = () => { const el = $("#miAmt"); if (el) { el.scrollIntoView(); el.focus(); } };
-  $("#pfSave").onclick = () => { me.phone = $("#pfPhone").value.trim(); me.email = $("#pfEmail").value.trim(); me.birthday = $("#pfBday").value; me.anniversary = $("#pfAnn").value; me.about = $("#pfAbout").value.trim(); save(); alert("Profile saved."); render(); };
+  $("#pfSave").onclick = async () => {
+    me.phone = $("#pfPhone").value.trim(); me.email = $("#pfEmail").value.trim();
+    me.birthday = $("#pfBday").value; me.anniversary = $("#pfAnn").value; me.about = $("#pfAbout").value.trim();
+    me.emergencyName = $("#pfEmName").value.trim(); me.emergencyPhone = $("#pfEmPhone").value.trim(); me.emergencyRel = $("#pfEmRel").value.trim();
+    save();
+    if (authSession) {
+      try {
+        const r = await sbFetch("rpc/update_my_profile", { method: "POST", body: JSON.stringify({
+          p_phone: me.phone || null, p_birthday: me.birthday || null, p_club_anniversary: me.anniversary || null,
+          p_about: me.about || null, p_emergency_name: me.emergencyName || null,
+          p_emergency_phone: me.emergencyPhone || null, p_emergency_relationship: me.emergencyRel || null }) });
+        if (!r.ok) { alert("Saved on this device, but syncing to the club database failed. Try again when signed in."); render(); return; }
+      } catch (e) { alert("Saved on this device, but syncing to the club database failed. Try again when signed in."); render(); return; }
+    }
+    alert("Profile saved."); render();
+  };
   $("#miAdd").onclick = () => { const v = Number($("#miAmt").value); if (!(v > 0)) return alert("Enter miles greater than 0."); const ml = { id: uid(), memberId: me.id, miles: v, at: Date.now() }; DB.mileage.unshift(ml); if (isUuid(me.id)) sbInsert("mileage_logs", { id: ml.id, member_id: me.id, miles: v, source: "manual" }); save(); render(); };
   $("#pinSave").onclick = () => { const p = $("#newPin").value.trim(); if (p.length < 4) return alert("PIN must be at least 4 numbers."); me.pinHash = hashPin(p); save(); alert("PIN changed."); };
 }

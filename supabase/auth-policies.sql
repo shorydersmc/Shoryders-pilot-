@@ -103,12 +103,19 @@ begin
   return v_id;
 end $$;
 
--- Self profile edit (no title/status/balance/emergency changes).
+-- Self profile edit (own phone/birthday/anniversary/about + own emergency
+-- contact; no title/status/balance changes). Emergency_* stays officers-only
+-- to read (column grants below + officer_member_details()).
+drop function if exists public.update_my_profile(text,date,date,text);
 create or replace function public.update_my_profile(
-  p_phone text, p_birthday date, p_club_anniversary date, p_about text)
+  p_phone text, p_birthday date, p_club_anniversary date, p_about text,
+  p_emergency_name text, p_emergency_phone text, p_emergency_relationship text)
 returns void language sql security definer set search_path = public as
 $$ update public.members set phone = coalesce(p_phone, phone),
-     birthday = p_birthday, club_anniversary = p_club_anniversary, about = p_about
+     birthday = p_birthday, club_anniversary = p_club_anniversary, about = p_about,
+     emergency_name = coalesce(p_emergency_name, emergency_name),
+     emergency_phone = coalesce(p_emergency_phone, emergency_phone),
+     emergency_relationship = coalesce(p_emergency_relationship, emergency_relationship)
    where auth_user_id = auth.uid() $$;
 
 -- ---------- Grants ----------
@@ -130,10 +137,10 @@ grant execute on function public.my_member_id(), public.my_title(),
   public.my_status(), public.is_full_admin(), public.is_officer(),
   public.is_dues_viewer(), public.is_active_retired(), public.dues_balances(),
   public.officer_member_details(), public.upsert_member(uuid,text,text,text,text,text,text,text,text,text,numeric),
-  public.update_my_profile(text,date,date,text) to authenticated;
+  public.update_my_profile(text,date,date,text,text,text,text) to authenticated;
 revoke execute on function public.dues_balances(), public.officer_member_details(),
   public.upsert_member(uuid,text,text,text,text,text,text,text,text,text,numeric),
-  public.update_my_profile(text,date,date,text) from anon, public;
+  public.update_my_profile(text,date,date,text,text,text,text) from anon, public;
 
 -- ---------- Policies (drop + recreate) ----------
 do $$
