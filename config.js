@@ -15,7 +15,7 @@ window.SHO_CONFIG = {
     name: "SHO RYDERS MC Arizona",
     cashApp: "$shorydersmc",
     cashAppUrl: "https://cash.app/$shorydersmc",
-    zelle: "",             // Treasurer / VP / President enters Zelle destination in-app
+    zelle: "520-270-3180",             // Treasurer / VP / President enters Zelle destination in-app
     duesActiveMonthly: 40, // dollars
     lateFee: 2,            // dollars, after the 2nd Saturday
     meetingRule: "Second Saturday of every month, 11:00 a.m."
