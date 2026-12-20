@@ -1,8 +1,9 @@
 "use strict";
-/* SHO RYDERS MC Arizona — officers pilot (phase 1)
-   Local pilot mode: localStorage, seeded with Quix full admin only.
-   Supabase-ready: fill SUPABASE_URL / SUPABASE_ANON_KEY in config.js,
-   run supabase/schema.sql, then swap the Store layer for Supabase queries.
+/* SHO RYDERS MC Arizona — officers pilot
+   Supabase REST sync (publishable key) with localStorage fallback:
+   if tables are missing or RLS returns no shared rows, the app keeps
+   working in local pilot mode and says so in the banner. Privacy rules
+   are enforced in the UI and, once Supabase Auth invites exist, by RLS.
    No real SMS/email delivery is claimed or attempted in this build. */
 const CFG = window.SHO_CONFIG || {};
 const CLUB = CFG.CLUB || { cashApp: "$shorydersmc", cashAppUrl: "https://cash.app/$shorydersmc", zelle: "", duesActiveMonthly: 40, lateFee: 2 };
@@ -12,7 +13,8 @@ const DUES_VIEWERS = ["President", "Vice President", "Sergeant at Arms", "Treasu
 const $ = (s, r) => (r || document).querySelector(s);
 const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const money = (n) => "$" + Number(n || 0).toFixed(2);
-const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const uid = () => (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const isUuid = (v) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v || "");
 function hashPin(pin) { let h = 5381; const s = "sho:" + pin; for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) >>> 0; return "h" + h.toString(36); }
 
 /* ---------- Store (local pilot; swap for Supabase later) ---------- */
@@ -31,6 +33,78 @@ try { DB = JSON.parse(localStorage.getItem(KEY)) || seed(); } catch (e) { DB = s
 function save() { localStorage.setItem(KEY, JSON.stringify(DB)); }
 save();
 let me = null, tab = "home";
+
+/* ---------- Supabase REST sync (graceful local fallback) ---------- */
+let syncState = SUPABASE_READY ? "checking" : "local"; // checking|shared|tables-missing|rls-empty|offline|local
+function syncBannerText() {
+  return {
+    shared: "Connected to Supabase: shared club data is loaded. Changes sync when the database allows them; anything blocked stays saved on this device.",
+    "tables-missing": "Local pilot mode: Supabase is connected but the club tables are not created yet (run supabase/schema.sql in the SQL editor). Data saves on this device only for now.",
+    "rls-empty": "Local pilot mode: Supabase tables exist but no shared rows are visible yet — row security needs member sign-in (Supabase Auth invites) before data is shared. Data saves on this device only for now.",
+    offline: "Local pilot mode: could not reach Supabase. Data saves on this device only and will re-check next open.",
+    checking: "Checking Supabase connection… data saves on this device meanwhile.",
+    local: "Pilot mode: data saves on this device only until Supabase keys are added in config.js."
+  }[syncState];
+}
+function refreshBanner() { const b = $("#pilotBanner"); if (b && me) b.textContent = syncBannerText(); }
+async function sbFetch(path, opts) {
+  const r = await fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/rest/v1/" + path, Object.assign({
+    headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + CFG.SUPABASE_ANON_KEY, "Content-Type": "application/json", Prefer: "return=representation" }
+  }, opts || {}));
+  const text = await r.text(); let data = null; try { data = text ? JSON.parse(text) : null; } catch (e) {}
+  return { ok: r.ok, status: r.status, data };
+}
+/* Fire-and-forget write: local save already happened; a blocked write
+   (missing table / RLS) never breaks the UI. */
+function sbInsert(table, row) {
+  if (!SUPABASE_READY || syncState === "tables-missing") return;
+  sbFetch(table, { method: "POST", body: JSON.stringify(row) }).catch(() => {});
+}
+function sbUpsert(table, row, conflict) {
+  if (!SUPABASE_READY || syncState === "tables-missing") return;
+  sbFetch(table + "?on_conflict=" + conflict, { method: "POST", headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + CFG.SUPABASE_ANON_KEY, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=representation" }, body: JSON.stringify(row) }).catch(() => {});
+}
+const mapMember = (r, prev) => ({ id: r.id, roadName: r.road_name || "", govName: r.gov_name || "", title: r.title || "Member",
+  status: r.status || "active", phone: r.phone || "", email: r.email || "", emergencyName: r.emergency_name || "",
+  emergencyPhone: r.emergency_phone || "", emergencyRel: r.emergency_relationship || "", birthday: r.birthday || "",
+  anniversary: r.club_anniversary || "", about: r.about || "", bloodType: r.blood_type || "", allergies: r.allergies || "",
+  prospectDues: r.prospect_dues, sponsor: r.sponsor_id || "", prospectSince: r.prospect_since || "",
+  fullAdmin: !!r.full_admin, pinHash: prev ? prev.pinHash : null, balance: Number(r.balance || 0) });
+async function syncFromSupabase() {
+  if (!SUPABASE_READY) { syncState = "local"; return; }
+  try {
+    const probe = await sbFetch("members?select=*&order=created_at.asc");
+    if (probe.status === 404) { syncState = "tables-missing"; refreshBanner(); return; }
+    if (!probe.ok) { syncState = "offline"; refreshBanner(); return; }
+    if (!Array.isArray(probe.data) || !probe.data.length) { syncState = "rls-empty"; refreshBanner(); return; }
+    const prevById = {}; DB.members.forEach((m) => { prevById[m.id] = m; if (m.roadName) prevById["road:" + m.roadName] = m; });
+    DB.members = probe.data.map((r) => mapMember(r, prevById[r.id] || prevById["road:" + (r.road_name || "")]));
+    const tables = { events: "events?select=*&order=starts_at.asc", announcements: "announcements?select=*&order=created_at.desc",
+      votes: "votes?select=*&order=created_at.desc", minutes: "minutes?select=*&order=created_at.desc",
+      documents: "documents?select=*&order=created_at.asc", suspensions: "suspensions?select=*&order=created_at.desc",
+      rsvps: "rsvps?select=*", paymentsPending: "payments_pending?select=*&status=eq.pending&order=created_at.asc",
+      ledger: "dues_ledger?select=*&order=created_at.desc", mileage: "mileage_logs?select=*&order=created_at.desc",
+      alerts: "alerts?select=*&order=created_at.desc" };
+    const got = {};
+    for (const k of Object.keys(tables)) { const r = await sbFetch(tables[k]); if (r.ok && Array.isArray(r.data)) got[k] = r.data; }
+    const nameOf = (id) => { const m = DB.members.find((x) => x.id === id); return m ? displayName(m) : ""; };
+    if (got.events) DB.events = got.events.map((e) => ({ id: e.id, title: e.title, at: new Date(e.starts_at).getTime(), location: e.location || "", zoom: e.zoom_url || "", mandatory: !!e.mandatory }));
+    if (got.announcements) DB.announcements = got.announcements.map((a) => ({ id: a.id, title: a.title, body: a.body, by: nameOf(a.created_by), at: new Date(a.created_at).getTime() }));
+    if (got.votes) DB.votes = got.votes.map((v) => ({ id: v.id, motion: v.motion, details: v.details || "", yes: v.yes || 0, no: v.no || 0, abstain: v.abstain || 0, result: v.result || "open", at: new Date(v.created_at).getTime() }));
+    if (got.minutes) DB.minutes = got.minutes.map((m) => ({ id: m.id, title: m.title, body: m.body, by: nameOf(m.created_by), at: new Date(m.created_at).getTime() }));
+    if (got.documents && got.documents.length) DB.documents = got.documents.map((d) => ({ id: d.id, title: d.title, note: d.category || "", url: d.storage_path || "" }));
+    if (got.suspensions) DB.suspensions = got.suspensions.map((x) => ({ id: x.id, who: nameOf(x.member_id), reason: x.reason, start: x.starts_on || "", end: x.ends_on || "" }));
+    if (got.rsvps) DB.rsvps = got.rsvps.map((r) => ({ id: r.event_id + ":" + r.member_id, eventId: r.event_id, memberId: r.member_id, status: r.status }));
+    if (got.paymentsPending) DB.paymentsPending = got.paymentsPending.map((p) => ({ id: p.id, memberId: p.member_id, amount: Number(p.amount), method: p.method, at: new Date(p.created_at).getTime() }));
+    if (got.ledger) DB.ledger = got.ledger.map((l) => ({ id: l.id, memberId: l.member_id, amount: Number(l.amount), note: l.note || l.kind, at: new Date(l.created_at).getTime() }));
+    if (got.mileage) DB.mileage = got.mileage.map((m) => ({ id: m.id, memberId: m.member_id, miles: Number(m.miles), at: new Date(m.created_at).getTime() }));
+    if (got.alerts) DB.alerts = got.alerts.map((a) => ({ id: a.id, text: a.text, ackedBy: a.acknowledged_at ? DB.members.map((m) => m.id) : [] }));
+    syncState = "shared"; save();
+    if (me) { const fresh = memberById(me.id); if (fresh) me = fresh; render(); }
+    refreshLoginList(); refreshBanner();
+  } catch (e) { syncState = "offline"; refreshBanner(); }
+}
+
 
 const isOfficer = (m) => m && (m.fullAdmin || OFFICERS.includes(m.title));
 const canSeeAllDues = (m) => m && (m.fullAdmin || DUES_VIEWERS.includes(m.title));
@@ -66,12 +140,11 @@ function enter(m) {
   me = m; tab = "home";
   $("#login").classList.add("hidden"); $("#splash").classList.add("hidden"); $("#app").classList.remove("hidden");
   $("#whoami").textContent = " — " + displayName(me) + (me.fullAdmin ? " · Full admin" : " · " + me.title);
-  $("#pilotBanner").textContent = SUPABASE_READY
-    ? "Supabase keys are set. Live data sync is the next wiring step — this build still reads/writes the local pilot store."
-    : "Pilot mode: data saves on this device only until Supabase keys are added in config.js.";
+  $("#pilotBanner").textContent = syncBannerText();
   render();
 }
 $("#logout").onclick = () => location.reload();
+syncFromSupabase();
 
 /* ---------- Tabs ---------- */
 function tabsFor() {
@@ -99,7 +172,7 @@ function vHome() {
   ${ann}
   <div class="card"><h3>Your dues</h3><p>Balance: <span class="${balanceClass(me.balance)}">${money(me.balance)}</span> <span class="muted">(green = ahead, red = behind, white = current). Only you${canSeeAllDues(me) ? " and dues officers" : ""} can see this.</span></p></div>`);
   document.querySelectorAll("[data-ack]").forEach((b) => b.onclick = () => { const a = DB.alerts.find((x) => x.id === b.dataset.ack); a.ackedBy = a.ackedBy || []; a.ackedBy.push(me.id); save(); render(); });
-  const post = $("#annPost"); if (post) post.onclick = () => { const t = $("#annTitle").value.trim(), b = $("#annBody").value.trim(); if (!t || !b) return alert("Title and announcement are both needed."); DB.announcements.unshift({ id: uid(), title: t, body: b, by: displayName(me), at: Date.now() }); save(); render(); };
+  const post = $("#annPost"); if (post) post.onclick = () => { const t = $("#annTitle").value.trim(), b = $("#annBody").value.trim(); if (!t || !b) return alert("Title and announcement are both needed."); const ann = { id: uid(), title: t, body: b, by: displayName(me), at: Date.now() }; DB.announcements.unshift(ann); save(); sbInsert("announcements", { id: ann.id, title: t, body: b, created_by: isUuid(me.id) ? me.id : null }); render(); };
 }
 
 /* ---------- Events + RSVP ---------- */
@@ -121,8 +194,8 @@ function vEvents() {
   <input id="evLoc" placeholder="Location"><input id="evZoom" placeholder="Zoom link (if any)">
   <label><input type="checkbox" id="evMand" style="width:auto" ${canAddMandatory ? "" : "disabled"}> Mandatory meeting/run ${canAddMandatory ? "" : "(officers only)"}</label>
   <button class="btn btn-primary" id="evAdd">Add event</button></div>`);
-  document.querySelectorAll("[data-rsvp]").forEach((b) => b.onclick = () => { const [eid, s] = b.dataset.rsvp.split(":"); DB.rsvps = DB.rsvps.filter((r) => !(r.eventId === eid && r.memberId === me.id)); DB.rsvps.push({ id: uid(), eventId: eid, memberId: me.id, status: s }); save(); render(); });
-  $("#evAdd").onclick = () => { const t = $("#evTitle").value.trim(), at = $("#evAt").value; if (!t || !at) return alert("Title and date/time are needed."); DB.events.push({ id: uid(), title: t, at: new Date(at).getTime(), location: $("#evLoc").value.trim(), zoom: $("#evZoom").value.trim(), mandatory: $("#evMand").checked }); DB.events.sort((a, b) => a.at - b.at); save(); render(); };
+  document.querySelectorAll("[data-rsvp]").forEach((b) => b.onclick = () => { const [eid, s] = b.dataset.rsvp.split(":"); DB.rsvps = DB.rsvps.filter((r) => !(r.eventId === eid && r.memberId === me.id)); DB.rsvps.push({ id: uid(), eventId: eid, memberId: me.id, status: s }); save(); if (isUuid(eid) && isUuid(me.id)) sbUpsert("rsvps", { event_id: eid, member_id: me.id, status: s }, "event_id,member_id"); render(); });
+  $("#evAdd").onclick = () => { const t = $("#evTitle").value.trim(), at = $("#evAt").value; if (!t || !at) return alert("Title and date/time are needed."); const ev = { id: uid(), title: t, at: new Date(at).getTime(), location: $("#evLoc").value.trim(), zoom: $("#evZoom").value.trim(), mandatory: $("#evMand").checked }; DB.events.push(ev); sbInsert("events", { id: ev.id, title: t, starts_at: new Date(at).toISOString(), location: ev.location, zoom_url: ev.zoom, mandatory: ev.mandatory, created_by: isUuid(me.id) ? me.id : null }); DB.events.sort((a, b) => a.at - b.at); save(); render(); };
 }
 
 /* ---------- Members ---------- */
@@ -137,7 +210,7 @@ function vMembers() {
       ${officer && m.govName ? `<br><span class="tiny muted">Government name (officers only): ${esc(m.govName)}</span>` : ""}</li>`).join("") + "</ul>" : "<p class='muted'>None yet.</p>"}</div>`;
   }).join("") + `
   <div class="card"><h3>Add member</h3>
-  <p class="tiny muted">Active/retired: road name, contact number and emergency contact required; government name optional. Prospects/hang-arounds: government name required, no road name. Roster changes by the Secretary need President + Vice President approval once Supabase is live; in this pilot, Quix/officers add directly for testing.</p>
+  <p class="tiny muted">Active/retired: road name, contact number and emergency contact required; government name optional. Prospects/hang-arounds: government name required, no road name. Roster changes by the Secretary need President + Vice President approval; in this pilot, Quix/officers add directly for testing. New members sync to Supabase when the database allows it.</p>
   <label>Title / Office<select id="nmTitle">${[...OFFICERS, "Member", "Retired member", "Prospect", "Hang-around"].map((t) => `<option>${t}</option>`).join("")}</select></label>
   <input id="nmRoad" placeholder="Road name"><input id="nmGov" placeholder="Government name (e.g. John Smith)">
   <input id="nmPhone" placeholder="Contact number *" inputmode="tel"><input id="nmEmail" placeholder="Email">
@@ -152,7 +225,9 @@ function vMembers() {
     if (!phone || !en || !ep || !er) return alert("Contact number and full emergency contact are required.");
     if ((status === "prospect" || status === "hang-around") && !gov) return alert("Government name is required for prospects and hang-arounds.");
     if ((status === "active" || status === "retired") && !road) return alert("Road name is required for active/retired members.");
-    DB.members.push({ id: uid(), roadName: (status === "prospect" || status === "hang-around") ? "" : road, govName: gov, title, status, phone, email: $("#nmEmail").value.trim(), emergencyName: en, emergencyPhone: ep, emergencyRel: er, birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: false, pinHash: null, balance: 0 });
+    const nm = { id: uid(), roadName: (status === "prospect" || status === "hang-around") ? "" : road, govName: gov, title, status, phone, email: $("#nmEmail").value.trim(), emergencyName: en, emergencyPhone: ep, emergencyRel: er, birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: false, pinHash: null, balance: 0 };
+    DB.members.push(nm);
+    sbInsert("members", { id: nm.id, road_name: nm.roadName || null, gov_name: gov || null, title, status, phone, email: nm.email || null, emergency_name: en, emergency_phone: ep, emergency_relationship: er });
     save(); render();
   };
 }
@@ -182,10 +257,10 @@ function vFinancial() {
     <h4>Payment destinations</h4><input id="setZelle" placeholder="Zelle destination" value="${esc(DB.settings.zelle)}">
     <input id="setCash" placeholder="Cash App $cashtag" value="${esc(DB.settings.cashApp)}">
     <button class="btn" id="setSave">Save destinations</button>
-    <h4>Excel import</h4><p class="muted">Treasurer Excel/CSV import (Member, Dues Paid, Dues Owed) wires up with Supabase. President, Vice President and Sergeant at Arms get a notification on every import. Not live in this pilot build.</p></div>` : ""}
+    <h4>Excel import</h4><p class="muted">Treasurer Excel/CSV import (Member, Dues Paid, Dues Owed) is still to wire up. President, Vice President and Sergeant at Arms get a notification on every import. Not live in this pilot build.</p></div>` : ""}
   <div class="card"><h3>Your ledger</h3>${DB.ledger.filter((l) => l.memberId === me.id).length ? "<ul class='clean'>" + DB.ledger.filter((l) => l.memberId === me.id).map((l) => `<li>${fmtDate(l.at)} — ${esc(l.note)}: ${money(l.amount)}</li>`).join("") + "</ul>" : "<p class='muted'>No entries yet.</p>"}</div>`);
   $("#payZelle").onclick = () => alert(DB.settings.zelle ? "Send Zelle to: " + DB.settings.zelle : "Zelle info has not been entered yet. Ask the Treasurer.");
-  $("#payRecord").onclick = () => { const amt = Number($("#payAmt").value); if (!(amt > 0)) return alert("Enter the amount you paid."); DB.paymentsPending.push({ id: uid(), memberId: me.id, amount: amt, method: "Cash App/Zelle/cash", at: Date.now() }); save(); alert("Recorded as pending. The Treasurer confirms it before it hits your ledger."); render(); };
+  $("#payRecord").onclick = () => { const amt = Number($("#payAmt").value); if (!(amt > 0)) return alert("Enter the amount you paid."); const pp = { id: uid(), memberId: me.id, amount: amt, method: "Cash App/Zelle/cash", at: Date.now() }; DB.paymentsPending.push(pp); if (isUuid(me.id)) sbInsert("payments_pending", { id: pp.id, member_id: me.id, amount: amt, method: pp.method }); save(); alert("Recorded as pending. The Treasurer confirms it before it hits your ledger."); render(); };
   document.querySelectorAll("[data-confirm]").forEach((b) => b.onclick = () => { const p = DB.paymentsPending.find((x) => x.id === b.dataset.confirm); const m = memberById(p.memberId); if (m) m.balance = Number(m.balance || 0) + p.amount; DB.ledger.unshift({ id: uid(), memberId: p.memberId, amount: p.amount, note: "Dues payment confirmed (" + p.method + ")", at: Date.now() }); DB.paymentsPending = DB.paymentsPending.filter((x) => x.id !== p.id); save(); render(); });
   const ss = $("#setSave"); if (ss) ss.onclick = () => { DB.settings.zelle = $("#setZelle").value.trim(); DB.settings.cashApp = $("#setCash").value.trim() || "$shorydersmc"; DB.settings.cashAppUrl = "https://cash.app/" + DB.settings.cashApp.replace(/^\$/, "$"); save(); render(); };
 }
@@ -200,7 +275,7 @@ function vVotes() {
   <div class="card"><h3>Record a vote</h3><input id="vtMotion" placeholder="Motion"><textarea id="vtDetails" placeholder="Details"></textarea>
   <button class="btn btn-primary" id="vtAdd">Add vote</button></div>`);
   document.querySelectorAll("[data-vote]").forEach((b) => b.onclick = () => { const [id, s] = b.dataset.vote.split(":"); const v = DB.votes.find((x) => x.id === id); v[s]++; save(); render(); });
-  $("#vtAdd").onclick = () => { const m = $("#vtMotion").value.trim(); if (!m) return alert("Motion is needed."); DB.votes.unshift({ id: uid(), motion: m, details: $("#vtDetails").value.trim(), yes: 0, no: 0, abstain: 0, result: "open", at: Date.now() }); save(); render(); };
+  $("#vtAdd").onclick = () => { const m = $("#vtMotion").value.trim(); if (!m) return alert("Motion is needed."); const vt = { id: uid(), motion: m, details: $("#vtDetails").value.trim(), yes: 0, no: 0, abstain: 0, result: "open", at: Date.now() }; DB.votes.unshift(vt); sbInsert("votes", { id: vt.id, motion: m, details: vt.details, result: "open" }); save(); render(); };
 }
 
 /* ---------- Minutes ---------- */
@@ -210,8 +285,8 @@ function vMinutes() {
   ${DB.minutes.length ? DB.minutes.map((m) => `<div class="card"><h3>${esc(m.title)}</h3><p class="tiny muted">${fmtDate(m.at)} · by ${esc(m.by)}</p><p>${esc(m.body)}</p></div>`).join("") : "<div class='card'><p class='muted'>No minutes recorded yet.</p></div>"}
   ${canWrite ? `<div class="card"><h3>Record monthly meeting minutes</h3><input id="mnTitle" placeholder="Meeting title / date"><textarea id="mnBody" rows="6" placeholder="Minutes / notes / action items"></textarea>
   <button class="btn btn-primary" id="mnAdd">Save minutes</button>
-  <p class="tiny muted">Audio recording + live transcription and sending notes to active members wire up with Supabase. Not live in this pilot build.</p></div>` : "<p class='muted'>Secretary records minutes; President/VP can step in. Everyone can read.</p>"}`);
-  const add = $("#mnAdd"); if (add) add.onclick = () => { const t = $("#mnTitle").value.trim(), b = $("#mnBody").value.trim(); if (!t || !b) return alert("Title and minutes are both needed."); DB.minutes.unshift({ id: uid(), title: t, body: b, by: displayName(me), at: Date.now() }); save(); render(); };
+  <p class="tiny muted">Audio recording + live transcription and sending notes to active members are not live in this pilot build.</p></div>` : "<p class='muted'>Secretary records minutes; President/VP can step in. Everyone can read.</p>"}`);
+  const add = $("#mnAdd"); if (add) add.onclick = () => { const t = $("#mnTitle").value.trim(), b = $("#mnBody").value.trim(); if (!t || !b) return alert("Title and minutes are both needed."); const mn = { id: uid(), title: t, body: b, by: displayName(me), at: Date.now() }; DB.minutes.unshift(mn); sbInsert("minutes", { id: mn.id, title: t, body: b, created_by: isUuid(me.id) ? me.id : null }); save(); render(); };
 }
 
 /* ---------- Vault ---------- */
@@ -220,7 +295,7 @@ function vVault() {
   screen(`<h2>Vault</h2><p class="muted">All active and retired members can see the vault. Officers upload/manage documents. Prospects and hang-arounds have no access.</p>
   ${DB.documents.map((d) => `<div class="card"><h3>${esc(d.title)}</h3><p>${esc(d.note || "")}</p>${d.url ? `<a class="btn" href="${esc(d.url)}" target="_blank" rel="noopener">Open / download</a>` : "<p class='tiny muted'>File link not added yet (Supabase Storage).</p>"}</div>`).join("")}
   ${isOfficer(me) ? `<div class="card"><h3>Add document link</h3><input id="docTitle" placeholder="Title (bylaws, rules, form...)"><input id="docUrl" placeholder="Supabase Storage file URL"><button class="btn btn-primary" id="docAdd">Add</button></div>` : ""}`);
-  const add = $("#docAdd"); if (add) add.onclick = () => { const t = $("#docTitle").value.trim(); if (!t) return alert("Title is needed."); DB.documents.push({ id: uid(), title: t, url: $("#docUrl").value.trim(), note: "" }); save(); render(); };
+  const add = $("#docAdd"); if (add) add.onclick = () => { const t = $("#docTitle").value.trim(); if (!t) return alert("Title is needed."); const dc = { id: uid(), title: t, url: $("#docUrl").value.trim(), note: "" }; DB.documents.push(dc); sbInsert("documents", { id: dc.id, title: t, storage_path: dc.url || null, uploaded_by: isUuid(me.id) ? me.id : null }); save(); render(); };
 }
 
 /* ---------- Officers ---------- */
@@ -272,6 +347,6 @@ function vMyClub() {
   $("#quickPay").onclick = () => { tab = "financial"; render(); };
   $("#quickMiles").onclick = () => { const el = $("#miAmt"); if (el) { el.scrollIntoView(); el.focus(); } };
   $("#pfSave").onclick = () => { me.phone = $("#pfPhone").value.trim(); me.email = $("#pfEmail").value.trim(); me.birthday = $("#pfBday").value; me.anniversary = $("#pfAnn").value; me.about = $("#pfAbout").value.trim(); save(); alert("Profile saved."); render(); };
-  $("#miAdd").onclick = () => { const v = Number($("#miAmt").value); if (!(v > 0)) return alert("Enter miles greater than 0."); DB.mileage.unshift({ id: uid(), memberId: me.id, miles: v, at: Date.now() }); save(); render(); };
+  $("#miAdd").onclick = () => { const v = Number($("#miAmt").value); if (!(v > 0)) return alert("Enter miles greater than 0."); const ml = { id: uid(), memberId: me.id, miles: v, at: Date.now() }; DB.mileage.unshift(ml); if (isUuid(me.id)) sbInsert("mileage_logs", { id: ml.id, member_id: me.id, miles: v, source: "manual" }); save(); render(); };
   $("#pinSave").onclick = () => { const p = $("#newPin").value.trim(); if (p.length < 4) return alert("PIN must be at least 4 numbers."); me.pinHash = hashPin(p); save(); alert("PIN changed."); };
 }
