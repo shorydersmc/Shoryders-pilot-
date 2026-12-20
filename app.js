@@ -38,18 +38,21 @@ let me = null, tab = "home";
 let syncState = SUPABASE_READY ? "checking" : "local"; // checking|shared|tables-missing|rls-empty|offline|local
 function syncBannerText() {
   return {
-    shared: "Connected to Supabase: shared club data is loaded. Changes sync when the database allows them; anything blocked stays saved on this device.",
+    shared: "Connected to Supabase: shared club data is loaded" + (authSession && authSession.user ? " as " + authSession.user.email : "") + ". Changes sync when your role allows them; anything blocked stays saved on this device.",
     "tables-missing": "Local pilot mode: Supabase is connected but the club tables are not created yet (run supabase/schema.sql in the SQL editor). Data saves on this device only for now.",
-    "rls-empty": "Local pilot mode: Supabase tables exist but no shared rows are visible yet — row security needs member sign-in (Supabase Auth invites) before data is shared. Data saves on this device only for now.",
+    "rls-empty": authSession ? "Signed in, but no member record is linked to this email yet — an officer must add your email to the roster (and auth-policies.sql must be run) before shared data loads. Data saves on this device meanwhile." : "Local pilot mode: sign in with the shared email login to load shared club data. PIN login is this-device only.",
     offline: "Local pilot mode: could not reach Supabase. Data saves on this device only and will re-check next open.",
     checking: "Checking Supabase connection… data saves on this device meanwhile.",
     local: "Pilot mode: data saves on this device only until Supabase keys are added in config.js."
   }[syncState];
 }
 function refreshBanner() { const b = $("#pilotBanner"); if (b && me) b.textContent = syncBannerText(); }
+let authSession = null;
+try { authSession = JSON.parse(localStorage.getItem("sho-auth-session") || "null"); } catch (e) {}
+function authToken() { return authSession && authSession.access_token ? authSession.access_token : CFG.SUPABASE_ANON_KEY; }
 async function sbFetch(path, opts) {
   const r = await fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/rest/v1/" + path, Object.assign({
-    headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + CFG.SUPABASE_ANON_KEY, "Content-Type": "application/json", Prefer: "return=representation" }
+    headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + authToken(), "Content-Type": "application/json", Prefer: "return=representation" }
   }, opts || {}));
   const text = await r.text(); let data = null; try { data = text ? JSON.parse(text) : null; } catch (e) {}
   return { ok: r.ok, status: r.status, data };
@@ -62,23 +65,29 @@ function sbInsert(table, row) {
 }
 function sbUpsert(table, row, conflict) {
   if (!SUPABASE_READY || syncState === "tables-missing") return;
-  sbFetch(table + "?on_conflict=" + conflict, { method: "POST", headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + CFG.SUPABASE_ANON_KEY, "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=representation" }, body: JSON.stringify(row) }).catch(() => {});
+  sbFetch(table + "?on_conflict=" + conflict, { method: "POST", headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + authToken(), "Content-Type": "application/json", Prefer: "resolution=merge-duplicates,return=representation" }, body: JSON.stringify(row) }).catch(() => {});
 }
 const mapMember = (r, prev) => ({ id: r.id, roadName: r.road_name || "", govName: r.gov_name || "", title: r.title || "Member",
   status: r.status || "active", phone: r.phone || "", email: r.email || "", emergencyName: r.emergency_name || "",
   emergencyPhone: r.emergency_phone || "", emergencyRel: r.emergency_relationship || "", birthday: r.birthday || "",
   anniversary: r.club_anniversary || "", about: r.about || "", bloodType: r.blood_type || "", allergies: r.allergies || "",
   prospectDues: r.prospect_dues, sponsor: r.sponsor_id || "", prospectSince: r.prospect_since || "",
-  fullAdmin: !!r.full_admin, pinHash: prev ? prev.pinHash : null, balance: Number(r.balance || 0) });
+  fullAdmin: !!r.full_admin, authUserId: r.auth_user_id || null, pinHash: prev ? prev.pinHash : null, balance: Number(r.balance || 0) });
 async function syncFromSupabase() {
   if (!SUPABASE_READY) { syncState = "local"; return; }
   try {
-    const probe = await sbFetch("members?select=*&order=created_at.asc");
+    const probe = await sbFetch("members?select=id,auth_user_id,road_name,title,status,phone,email,birthday,club_anniversary,about,prospect_dues,sponsor_id,prospect_since,full_admin,created_at&order=created_at.asc");
     if (probe.status === 404) { syncState = "tables-missing"; refreshBanner(); return; }
-    if (!probe.ok) { syncState = "offline"; refreshBanner(); return; }
+    if (!probe.ok) { syncState = (probe.status === 401 || probe.status === 403) ? "rls-empty" : "offline"; refreshBanner(); return; }
     if (!Array.isArray(probe.data) || !probe.data.length) { syncState = "rls-empty"; refreshBanner(); return; }
     const prevById = {}; DB.members.forEach((m) => { prevById[m.id] = m; if (m.roadName) prevById["road:" + m.roadName] = m; });
     DB.members = probe.data.map((r) => mapMember(r, prevById[r.id] || prevById["road:" + (r.road_name || "")]));
+    if (authSession) { // balances + officer-only details via RLS-gated functions
+      const bal = await sbFetch("rpc/dues_balances", { method: "POST", body: "{}" });
+      if (bal.ok && Array.isArray(bal.data)) bal.data.forEach((b) => { const m = memberById(b.member_id); if (m) m.balance = Number(b.balance || 0); });
+      const det = await sbFetch("rpc/officer_member_details", { method: "POST", body: "{}" });
+      if (det.ok && Array.isArray(det.data)) det.data.forEach((d) => { const m = memberById(d.member_id); if (m) { m.govName = d.gov_name || ""; m.emergencyName = d.emergency_name || ""; m.emergencyPhone = d.emergency_phone || ""; m.emergencyRel = d.emergency_relationship || ""; m.bloodType = d.blood_type || ""; m.allergies = d.allergies || ""; } });
+    }
     const tables = { events: "events?select=*&order=starts_at.asc", announcements: "announcements?select=*&order=created_at.desc",
       votes: "votes?select=*&order=created_at.desc", minutes: "minutes?select=*&order=created_at.desc",
       documents: "documents?select=*&order=created_at.asc", suspensions: "suspensions?select=*&order=created_at.desc",
@@ -136,6 +145,55 @@ $("#doLogin").onclick = () => {
   if (m.pinHash !== hashPin(pin)) { msg.textContent = "That PIN does not match. Try again, or ask Quix/an officer to reset it."; return; }
   enter(m);
 };
+
+/* ---------- Supabase Auth (shared login) ---------- */
+async function authFetch(path, body) {
+  const r = await fetch(CFG.SUPABASE_URL.replace(/\/$/, "") + "/auth/v1/" + path, {
+    method: "POST", headers: { apikey: CFG.SUPABASE_ANON_KEY, "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : undefined });
+  const text = await r.text(); let data = null; try { data = text ? JSON.parse(text) : null; } catch (e) {}
+  return { ok: r.ok, status: r.status, data };
+}
+function saveSession(data) {
+  if (data && data.access_token) { authSession = data; localStorage.setItem("sho-auth-session", JSON.stringify(data)); }
+}
+async function finishAuthLogin(msg) {
+  await syncFromSupabase();
+  const email = (authSession.user && authSession.user.email || "").toLowerCase();
+  const uidAuth = authSession.user && authSession.user.id;
+  let m = DB.members.find((x) => x.authUserId && x.authUserId === uidAuth)
+       || DB.members.find((x) => (x.email || "").toLowerCase() === email && email);
+  if (m && !m.authUserId && isUuid(m.id)) { // link member row to this auth user
+    const r = await sbFetch("members?id=eq." + m.id, { method: "PATCH", body: JSON.stringify({ auth_user_id: uidAuth }) });
+    if (r.ok) { m.authUserId = uidAuth; await syncFromSupabase(); m = memberById(m.id) || m; }
+  }
+  if (!m) { // signed in but not on roster yet: local stub, no shared rows until officer adds email
+    m = { id: "auth-" + (uidAuth || email), roadName: email.split("@")[0] || "Member", govName: "", title: "Member",
+      status: "active", phone: "", email, emergencyName: "", emergencyPhone: "", emergencyRel: "", birthday: "",
+      anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "",
+      fullAdmin: false, pinHash: null, balance: 0 };
+    if (!memberById(m.id)) DB.members.push(m);
+    save(); if (msg) msg.textContent = "Signed in, but no roster record has this email yet. Ask an officer to add it.";
+  }
+  enter(m);
+}
+$("#doAuthLogin").onclick = async () => {
+  const email = $("#authEmail").value.trim(), password = $("#authPassword").value, msg = $("#authMsg");
+  if (!email || !password) { msg.textContent = "Email and password are both needed."; return; }
+  msg.textContent = "Signing in…";
+  const r = await authFetch("token?grant_type=password", { email, password });
+  if (!r.ok || !r.data.access_token) { msg.textContent = "Sign-in failed: " + ((r.data && (r.data.error_description || r.data.msg || r.data.error)) || "check email/password, or create the account first."); return; }
+  saveSession(r.data); msg.textContent = ""; finishAuthLogin(msg);
+};
+$("#doAuthSignup").onclick = async () => {
+  const email = $("#authEmail").value.trim(), password = $("#authPassword").value, msg = $("#authMsg");
+  if (!email || password.length < 6) { msg.textContent = "Email and a password of at least 6 characters are needed to create an account."; return; }
+  msg.textContent = "Creating account…";
+  const r = await authFetch("signup", { email, password });
+  if (!r.ok) { msg.textContent = "Sign-up failed: " + ((r.data && (r.data.error_description || r.data.msg || r.data.error)) || r.status); return; }
+  if (r.data && r.data.access_token) { saveSession(r.data); msg.textContent = ""; finishAuthLogin(msg); }
+  else msg.textContent = "Account created. Check that email to confirm, then sign in above. An officer still must put this email on your roster record.";
+};
 function enter(m) {
   me = m; tab = "home";
   $("#login").classList.add("hidden"); $("#splash").classList.add("hidden"); $("#app").classList.remove("hidden");
@@ -143,8 +201,9 @@ function enter(m) {
   $("#pilotBanner").textContent = syncBannerText();
   render();
 }
-$("#logout").onclick = () => location.reload();
+$("#logout").onclick = async () => { if (authSession) { try { await fetch(CFG.SUPABASE_URL.replace(/\/$/,"") + "/auth/v1/logout", { method: "POST", headers: { apikey: CFG.SUPABASE_ANON_KEY, Authorization: "Bearer " + authToken() } }); } catch (e) {} localStorage.removeItem("sho-auth-session"); } location.reload(); };
 syncFromSupabase();
+if (authSession && authSession.user) { const m = $("#authMsg"); if (m) m.textContent = "Signed in as " + authSession.user.email + " — tap Sign In again if shared data does not load, or use PIN fallback below."; const e = $("#authEmail"); if (e) e.value = authSession.user.email || ""; }
 
 /* ---------- Tabs ---------- */
 function tabsFor() {
@@ -227,7 +286,7 @@ function vMembers() {
     if ((status === "active" || status === "retired") && !road) return alert("Road name is required for active/retired members.");
     const nm = { id: uid(), roadName: (status === "prospect" || status === "hang-around") ? "" : road, govName: gov, title, status, phone, email: $("#nmEmail").value.trim(), emergencyName: en, emergencyPhone: ep, emergencyRel: er, birthday: "", anniversary: "", about: "", bloodType: "", allergies: "", prospectDues: null, sponsor: "", prospectSince: "", fullAdmin: false, pinHash: null, balance: 0 };
     DB.members.push(nm);
-    sbInsert("members", { id: nm.id, road_name: nm.roadName || null, gov_name: gov || null, title, status, phone, email: nm.email || null, emergency_name: en, emergency_phone: ep, emergency_relationship: er });
+    if (authSession) sbFetch("rpc/upsert_member", { method: "POST", body: JSON.stringify({ p_id: null, p_road_name: nm.roadName || null, p_gov_name: gov || null, p_title: title, p_status: status, p_phone: phone, p_email: nm.email || null, p_emergency_name: en, p_emergency_phone: ep, p_emergency_relationship: er, p_prospect_dues: null }) }).catch(() => {});
     save(); render();
   };
 }

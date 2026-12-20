@@ -22,7 +22,14 @@
 
 <div id="login" class="login hidden">
   <h2>Member Login</h2>
-  <p class="muted">Pick your name and enter your PIN. First time in, you will set your own PIN.</p>
+  <p class="muted"><strong>Shared club login (Supabase Auth):</strong> sign in with the email an officer put on your member record. This is what loads shared roster, dues and events.</p>
+  <label>Email<input id="authEmail" type="email" autocomplete="email" placeholder="you@example.com"></label>
+  <label>Password<input id="authPassword" type="password" autocomplete="current-password" placeholder="Your password"></label>
+  <p id="authMsg" class="msg" role="alert"></p>
+  <button id="doAuthLogin" class="btn btn-primary btn-big">Sign In (shared)</button>
+  <button id="doAuthSignup" class="btn btn-ghost">Create account with this email</button>
+  <hr>
+  <p class="muted"><strong>Local PIN fallback (this device only):</strong> pick your name and enter your PIN. First time in, you will set your own PIN. PIN login does not load shared data.</p>
   <label>Member
     <select id="loginMember"></select>
   </label>
@@ -32,7 +39,7 @@
   <p id="loginMsg" class="msg" role="alert"></p>
   <button id="doLogin" class="btn btn-primary btn-big">Log In</button>
   <button id="backSplash" class="btn btn-ghost">Back</button>
-  <p class="tiny muted">Forgot PIN? Ask Quix (full admin) or an officer to reset it. Real text/email recovery codes turn on when Supabase + texting are connected — they are not live in this pilot build.</p>
+  <p class="tiny muted">Forgot PIN? Ask Quix (full admin) or an officer to reset it. Use the shared email login above for shared data; texting recovery is not live yet.</p>
 </div>
 
 <div id="app" class="hidden">
